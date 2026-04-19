@@ -10,8 +10,8 @@ The program is built for a simple double-click workflow:
 2. It creates a `DATABASE` folder and `readme.txt`
 3. Put your input files into `DATABASE`
 4. Run the `.exe` again
-5. Review the file scan and disk space estimate
-6. Start import
+5. Review the file scan, disk space estimate, and worker count
+6. Confirm with `yes/no` or `y/n`
 7. Get the result in `db/DATABASE.hash160.bin`
 
 ## Supported input file types
@@ -38,10 +38,10 @@ The output file is a raw binary file containing consecutive 20-byte records:
 
 - `db/DATABASE.hash160.bin`
 
-The workflow is split into two steps:
+The workflow is split into two stages:
 
-1. Stream conversion into temporary shard files
-2. Final streaming dedup into the output `.bin`
+1. Multiprocess conversion into temporary shard files
+2. Multiprocess final dedup into the output `.bin`
 
 SQLite is not used.
 

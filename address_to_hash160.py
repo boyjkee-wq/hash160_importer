@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import multiprocessing
+import os
 import shutil
 import sys
 import uuid
+from concurrent.futures import ALL_COMPLETED, FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,9 +21,11 @@ README_PATH = SCRIPT_DIR / "readme.txt"
 OUTPUT_PATH = OUTPUT_DIR / "DATABASE.hash160.bin"
 TEXT_EXTENSIONS = {".txt", ".csv", ".tsv", ".log", ".list", ".lst", ".dat"}
 RECORD_SIZE = 20
-IMPORT_CONFIRMATION = "ИМПОРТИРОВАТЬ"
+ADDRESS_BATCH_SIZE = 50_000
+MAX_PENDING_BATCHES_PER_WORKER = 2
 IN_MEMORY_SHARD_THRESHOLD = 32 * 1024 * 1024
 TEMP_SPACE_OVERHEAD = 64 * 1024 * 1024
+YES_VALUES = {"y", "yes", "д", "да"}
 BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 BASE58_MAP = {char: index for index, char in enumerate(BASE58_ALPHABET)}
 XRP_BASE58_ALPHABET = "rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz"
@@ -39,8 +44,8 @@ README_CONTENT = """Конвертер address -> hash160
 5. Каждый адрес должен быть на отдельной строке.
 6. Если в строке после адреса есть пробелы, табы, баланс или другой хвост, конвертер возьмёт только первый токен в строке.
 7. После того как файлы готовы, снова запустите программу.
-8. Программа покажет найденные файлы, число строк и оценку требуемого места на диске.
-9. Чтобы начать обработку, введите слово ИМПОРТИРОВАТЬ.
+8. Программа покажет найденные файлы, число строк, оценку места и число worker-процессов.
+9. На вопрос о старте ответьте yes/no или y/n.
 10. На выходе будет создан файл db/DATABASE.hash160.bin рядом с программой.
 
 Что поддерживается:
@@ -56,9 +61,9 @@ README_CONTENT = """Конвертер address -> hash160
 - невалидные строки
 
 Важно:
-- На первом этапе программа потоково конвертирует адреса во временные бинарные shard-файлы.
-- На втором этапе выполняется финальный потоковый дедуп этих shard-файлов.
-- SQLite не используется.
+- Конвертация и финальный дедуп работают в несколько процессов.
+- На первом этапе программа многопроцессно конвертирует адреса во временные shard-файлы.
+- На втором этапе выполняется многопроцессный финальный дедуп этих shard-файлов.
 - Результат .bin содержит подряд идущие 20-байтные записи без разделителей.
 - Итоговый .bin и временные служебные файлы создаются в папке db.
 - Если выходной db/DATABASE.hash160.bin уже существует, при новом импорте он будет перезаписан.
@@ -137,6 +142,11 @@ def format_bytes(size: int) -> str:
     return f"{value:.2f} {unit}"
 
 
+def get_worker_count() -> int:
+    cpu_count = os.cpu_count() or 1
+    return min(18, max(1, cpu_count - 2))
+
+
 def ensure_bootstrap_files() -> list[Path]:
     created_or_updated: list[Path] = []
     if not DATABASE_DIR.exists():
@@ -189,7 +199,7 @@ def scan_input_files(input_files: list[Path]) -> ScanSummary:
 
 def estimate_required_space(scan_summary: ScanSummary) -> SpaceEstimate:
     estimated_output_bytes = scan_summary.total_nonempty_lines * RECORD_SIZE
-    estimated_temp_bytes = estimated_output_bytes
+    estimated_temp_bytes = estimated_output_bytes * 2
     additional_work_bytes = estimated_output_bytes + estimated_temp_bytes + TEMP_SPACE_OVERHEAD
     peak_total_bytes = scan_summary.total_size_bytes + additional_work_bytes
     free_bytes = shutil.disk_usage(SCRIPT_DIR).free
@@ -202,8 +212,9 @@ def estimate_required_space(scan_summary: ScanSummary) -> SpaceEstimate:
     )
 
 
-def print_preview(scan_summary: ScanSummary, space_estimate: SpaceEstimate) -> None:
+def print_preview(scan_summary: ScanSummary, space_estimate: SpaceEstimate, worker_count: int) -> None:
     print(f"Найдено текстовых файлов: {len(scan_summary.files)}")
+    print(f"Worker-процессов будет использовано: {worker_count}")
     print()
     print("Список файлов:")
     for info in scan_summary.files:
@@ -232,11 +243,8 @@ def print_preview(scan_summary: ScanSummary, space_estimate: SpaceEstimate) -> N
 
 def confirm_import() -> bool:
     print()
-    raw = input(
-        f"Введите {IMPORT_CONFIRMATION} и нажмите Enter, чтобы начать импорт: "
-    ).strip()
-    normalized = raw.casefold()
-    return normalized in {IMPORT_CONFIRMATION.casefold(), "import", "1"}
+    raw = input("Начать конвертацию? [y/N]: ").strip().casefold()
+    return raw in YES_VALUES
 
 
 def sha256d(data: bytes) -> bytes:
@@ -433,6 +441,27 @@ def address_to_hash160(address: str) -> bytes | None:
     return None
 
 
+def process_address_batch(addresses: list[str]) -> tuple[dict[int, bytes], int, int, int]:
+    shard_buffers: dict[int, bytearray] = {}
+    supported_candidates = 0
+    converted = 0
+    skipped = 0
+
+    for address in addresses:
+        if looks_supported(address):
+            supported_candidates += 1
+
+        hash160 = address_to_hash160(address)
+        if hash160 is None:
+            skipped += 1
+            continue
+
+        converted += 1
+        shard_buffers.setdefault(hash160[0], bytearray()).extend(hash160)
+
+    return {key: bytes(value) for key, value in shard_buffers.items()}, supported_candidates, converted, skipped
+
+
 def make_work_dir() -> Path:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     work_dir = OUTPUT_DIR / f"_hash160_work_{uuid.uuid4().hex}"
@@ -451,44 +480,95 @@ def read_records(path: Path):
             yield chunk
 
 
-def convert_inputs_to_shards(input_files: list[Path], work_dir: Path, stats: Stats) -> list[Path]:
+def collect_conversion_results(
+    pending_futures,
+    writers: WriterPool,
+    work_dir: Path,
+    stats: Stats,
+    shard_paths: set[Path],
+    wait_for_all: bool,
+):
+    if not pending_futures:
+        return pending_futures
+
+    done, remaining = wait(
+        pending_futures,
+        return_when=ALL_COMPLETED if wait_for_all else FIRST_COMPLETED,
+    )
+
+    for future in done:
+        shard_buffers, supported_candidates, converted, skipped = future.result()
+        stats.supported_candidates += supported_candidates
+        stats.converted += converted
+        stats.skipped += skipped
+        for shard_key, payload in shard_buffers.items():
+            shard_path = work_dir / f"{shard_key:02x}.bin"
+            writers.write(shard_path, payload)
+            shard_paths.add(shard_path)
+
+    return remaining
+
+
+def convert_inputs_to_shards(
+    input_files: list[Path],
+    work_dir: Path,
+    stats: Stats,
+    worker_count: int,
+) -> list[Path]:
     shard_paths: set[Path] = set()
     writers = WriterPool()
+    max_pending = max(1, worker_count * MAX_PENDING_BATCHES_PER_WORKER)
     total_files = len(input_files)
 
-    try:
-        for index, file_path in enumerate(input_files, start=1):
-            print(f"[Конвертация {index}/{total_files}] Начат файл: {file_path.name}")
-            file_line_count = 0
-            with file_path.open("r", encoding="utf-8", errors="ignore") as source:
-                for line in source:
-                    stats.lines_read += 1
-                    file_line_count += 1
-                    address = extract_address(line)
-                    if not address:
-                        stats.skipped += 1
-                        continue
+    with ProcessPoolExecutor(max_workers=worker_count) as executor:
+        try:
+            for index, file_path in enumerate(input_files, start=1):
+                print(f"[Конвертация {index}/{total_files}] Начат файл: {file_path.name}")
+                file_line_count = 0
+                pending_futures = set()
+                batch: list[str] = []
 
-                    if looks_supported(address):
-                        stats.supported_candidates += 1
+                with file_path.open("r", encoding="utf-8", errors="ignore") as source:
+                    for line in source:
+                        stats.lines_read += 1
+                        file_line_count += 1
+                        address = extract_address(line)
+                        if not address:
+                            stats.skipped += 1
+                            continue
 
-                    hash160 = address_to_hash160(address)
-                    if hash160 is None:
-                        stats.skipped += 1
-                        continue
+                        batch.append(address)
+                        if len(batch) >= ADDRESS_BATCH_SIZE:
+                            pending_futures.add(executor.submit(process_address_batch, batch))
+                            batch = []
+                            if len(pending_futures) >= max_pending:
+                                pending_futures = collect_conversion_results(
+                                    pending_futures,
+                                    writers,
+                                    work_dir,
+                                    stats,
+                                    shard_paths,
+                                    wait_for_all=False,
+                                )
 
-                    stats.converted += 1
-                    shard_path = work_dir / f"{hash160[0]:02x}.bin"
-                    writers.write(shard_path, hash160)
-                    shard_paths.add(shard_path)
+                if batch:
+                    pending_futures.add(executor.submit(process_address_batch, batch))
 
-            stats.files_processed += 1
-            print(
-                f"[Конвертация {index}/{total_files}] Завершён файл: {file_path.name} | "
-                f"строк прочитано: {file_line_count} | конвертировано записей сейчас: {stats.converted}"
-            )
-    finally:
-        writers.close()
+                pending_futures = collect_conversion_results(
+                    pending_futures,
+                    writers,
+                    work_dir,
+                    stats,
+                    shard_paths,
+                    wait_for_all=True,
+                )
+                stats.files_processed += 1
+                print(
+                    f"[Конвертация {index}/{total_files}] Завершён файл: {file_path.name} | "
+                    f"строк прочитано: {file_line_count} | конвертировано записей сейчас: {stats.converted}"
+                )
+        finally:
+            writers.close()
 
     return sorted(shard_paths)
 
@@ -509,49 +589,85 @@ def partition_shard_file(shard_path: Path, next_level: int) -> list[Path]:
     return sorted(children)
 
 
-def dedupe_shard_file(shard_path: Path, level: int, output_handle, stats: Stats) -> None:
+def dedupe_shard_recursive(shard_path: Path, level: int, output_handle) -> tuple[int, int]:
     shard_size = shard_path.stat().st_size
     if shard_size == 0:
         shard_path.unlink(missing_ok=True)
-        return
+        return 0, 0
 
     if shard_size % RECORD_SIZE != 0:
         raise ValueError(f"Неверный размер shard-файла: {shard_path}")
 
     if shard_size <= IN_MEMORY_SHARD_THRESHOLD or level >= RECORD_SIZE - 1:
         seen: set[bytes] = set()
+        unique_count = 0
+        duplicate_count = 0
         for record in read_records(shard_path):
             if record in seen:
-                stats.duplicates_removed += 1
+                duplicate_count += 1
                 continue
             seen.add(record)
             output_handle.write(record)
-            stats.unique_written += 1
+            unique_count += 1
         shard_path.unlink(missing_ok=True)
+        return unique_count, duplicate_count
+
+    child_paths = partition_shard_file(shard_path, level + 1)
+    unique_count = 0
+    duplicate_count = 0
+    for child_path in child_paths:
+        child_unique, child_duplicates = dedupe_shard_recursive(child_path, level + 1, output_handle)
+        unique_count += child_unique
+        duplicate_count += child_duplicates
+    return unique_count, duplicate_count
+
+
+def dedupe_shard_worker(shard_path_str: str) -> tuple[str, int, int]:
+    shard_path = Path(shard_path_str)
+    unique_path = shard_path.with_name(f"{shard_path.stem}.unique.bin")
+    with unique_path.open("wb") as output_handle:
+        unique_count, duplicate_count = dedupe_shard_recursive(shard_path, 0, output_handle)
+    return str(unique_path), unique_count, duplicate_count
+
+
+def finalize_dedup(shard_paths: list[Path], work_dir: Path, stats: Stats, worker_count: int) -> None:
+    unique_output_paths: list[Path] = []
+    existing_shards = [path for path in shard_paths if path.exists()]
+    total_shards = len(existing_shards)
+    if not existing_shards:
+        OUTPUT_PATH.write_bytes(b"")
+        shutil.rmtree(work_dir, ignore_errors=True)
         return
 
-    print(
-        f"[Финальный дедуп] Shard {shard_path.name} слишком большой ({format_bytes(shard_size)}), "
-        f"делю по байту #{level + 2}"
-    )
-    child_paths = partition_shard_file(shard_path, level + 1)
-    for child_path in child_paths:
-        dedupe_shard_file(child_path, level + 1, output_handle, stats)
+    with ProcessPoolExecutor(max_workers=min(worker_count, total_shards)) as executor:
+        future_to_name = {
+            executor.submit(dedupe_shard_worker, str(shard_path)): shard_path.name
+            for shard_path in existing_shards
+        }
+        pending_futures = set(future_to_name)
+        completed = 0
 
+        while pending_futures:
+            done, pending_futures = wait(pending_futures, return_when=FIRST_COMPLETED)
+            for future in done:
+                completed += 1
+                unique_output_path_str, unique_count, duplicate_count = future.result()
+                unique_output_paths.append(Path(unique_output_path_str))
+                stats.unique_written += unique_count
+                stats.duplicates_removed += duplicate_count
+                print(f"[Финальный дедуп {completed}/{total_shards}] Готов shard: {future_to_name[future]}")
 
-def finalize_dedup(shard_paths: list[Path], work_dir: Path, stats: Stats) -> None:
-    with OUTPUT_PATH.open("wb") as output_handle:
-        total_shards = len(shard_paths)
-        for index, shard_path in enumerate(shard_paths, start=1):
-            if not shard_path.exists():
-                continue
-            print(f"[Финальный дедуп {index}/{total_shards}] Обрабатываю shard: {shard_path.name}")
-            dedupe_shard_file(shard_path, 0, output_handle, stats)
+    with OUTPUT_PATH.open("wb") as final_output:
+        for unique_output_path in sorted(unique_output_paths):
+            with unique_output_path.open("rb") as source:
+                shutil.copyfileobj(source, final_output, length=1024 * 1024)
+            unique_output_path.unlink(missing_ok=True)
 
     shutil.rmtree(work_dir, ignore_errors=True)
 
 
-def print_summary(stats: Stats) -> None:
+def print_summary(stats: Stats, worker_count: int) -> None:
+    print(f"Worker-процессов использовано: {worker_count}")
     print(f"Обработано файлов: {stats.files_processed}")
     print(f"Прочитано строк: {stats.lines_read}")
     print(f"Похоже на поддерживаемые адреса: {stats.supported_candidates}")
@@ -573,6 +689,8 @@ def maybe_print_work_dir(work_dir: Path | None) -> None:
 
 
 def run() -> tuple[int, Path | None]:
+    worker_count = get_worker_count()
+
     print_stage("ЭТАП 1/6 — ПОДГОТОВКА ОКРУЖЕНИЯ")
     created_or_updated = ensure_bootstrap_files()
     if created_or_updated:
@@ -597,24 +715,24 @@ def run() -> tuple[int, Path | None]:
 
     print_stage("ЭТАП 3/6 — ПРЕДПРОСМОТР И ОЦЕНКА МЕСТА")
     space_estimate = estimate_required_space(scan_summary)
-    print_preview(scan_summary, space_estimate)
+    print_preview(scan_summary, space_estimate, worker_count)
 
     if not confirm_import():
         print()
-        print("Импорт отменён пользователем.")
+        print("Конвертация отменена пользователем.")
         return 0, None
 
     work_dir = make_work_dir()
     stats = Stats()
 
-    print_stage("ЭТАП 4/6 — ПОТОКОВАЯ КОНВЕРТАЦИЯ В SHARD-ФАЙЛЫ")
-    shard_paths = convert_inputs_to_shards(input_files, work_dir, stats)
+    print_stage("ЭТАП 4/6 — МНОГОПРОЦЕССНАЯ КОНВЕРТАЦИЯ В SHARD-ФАЙЛЫ")
+    shard_paths = convert_inputs_to_shards(input_files, work_dir, stats, worker_count)
 
-    print_stage("ЭТАП 5/6 — ФИНАЛЬНЫЙ ПОТОКОВЫЙ ДЕДУП")
-    finalize_dedup(shard_paths, work_dir, stats)
+    print_stage("ЭТАП 5/6 — МНОГОПРОЦЕССНЫЙ ФИНАЛЬНЫЙ ДЕДУП")
+    finalize_dedup(shard_paths, work_dir, stats, worker_count)
 
     print_stage("ЭТАП 6/6 — ИТОГОВАЯ СВОДКА")
-    print_summary(stats)
+    print_summary(stats, worker_count)
     return 0, work_dir
 
 
@@ -638,4 +756,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     sys.exit(main())
