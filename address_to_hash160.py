@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import shutil
-import sqlite3
 import sys
 import uuid
 from dataclasses import dataclass
@@ -17,6 +16,11 @@ DATABASE_DIR = SCRIPT_DIR / "DATABASE"
 OUTPUT_DIR = SCRIPT_DIR / "db"
 README_PATH = SCRIPT_DIR / "readme.txt"
 OUTPUT_PATH = OUTPUT_DIR / "DATABASE.hash160.bin"
+TEXT_EXTENSIONS = {".txt", ".csv", ".tsv", ".log", ".list", ".lst", ".dat"}
+RECORD_SIZE = 20
+IMPORT_CONFIRMATION = "ИМПОРТИРОВАТЬ"
+IN_MEMORY_SHARD_THRESHOLD = 32 * 1024 * 1024
+TEMP_SPACE_OVERHEAD = 64 * 1024 * 1024
 BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 BASE58_MAP = {char: index for index, char in enumerate(BASE58_ALPHABET)}
 XRP_BASE58_ALPHABET = "rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz"
@@ -24,26 +28,20 @@ XRP_BASE58_MAP = {char: index for index, char in enumerate(XRP_BASE58_ALPHABET)}
 BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 BECH32_MAP = {char: index for index, char in enumerate(BECH32_CHARSET)}
 HEX_CHARS = set("0123456789abcdefABCDEF")
-IMPORT_CONFIRMATION = "ИМПОРТИРОВАТЬ"
-SQLITE_COMMIT_EVERY = 10_000
-SQLITE_ESTIMATED_BYTES_PER_ROW = 128
-SQLITE_ESTIMATED_BASE_OVERHEAD = 128 * 1024 * 1024
 
 README_CONTENT = """Конвертер address -> hash160
 
 Как пользоваться:
 1. Положите этот файл рядом с исполняемым файлом конвертера.
 2. Откройте папку DATABASE.
-3. Скопируйте в DATABASE свои .txt файлы с адресами.
-4. Каждый адрес должен быть на отдельной строке.
-5. Если в строке после адреса есть пробелы, табы, баланс или другой хвост, конвертер возьмёт только первый токен в строке.
-6. После того как файлы готовы, снова запустите программу.
-7. Программа покажет:
-   - какие .txt файлы найдены
-   - сколько непустых строк найдено
-   - примерную оценку требуемого места на диске
-8. Чтобы начать обработку, введите слово ИМПОРТИРОВАТЬ.
-9. На выходе будет создан файл db/DATABASE.hash160.bin рядом с программой.
+3. Скопируйте в DATABASE свои текстовые файлы.
+4. Поддерживаются расширения: .txt, .csv, .tsv, .log, .list, .lst, .dat.
+5. Каждый адрес должен быть на отдельной строке.
+6. Если в строке после адреса есть пробелы, табы, баланс или другой хвост, конвертер возьмёт только первый токен в строке.
+7. После того как файлы готовы, снова запустите программу.
+8. Программа покажет найденные файлы, число строк и оценку требуемого места на диске.
+9. Чтобы начать обработку, введите слово ИМПОРТИРОВАТЬ.
+10. На выходе будет создан файл db/DATABASE.hash160.bin рядом с программой.
 
 Что поддерживается:
 - EVM-совместимые адреса: 0x + 40 hex
@@ -58,7 +56,9 @@ README_CONTENT = """Конвертер address -> hash160
 - невалидные строки
 
 Важно:
-- Дедупликация выполняется на диске через SQLite, а не в RAM.
+- На первом этапе программа потоково конвертирует адреса во временные бинарные shard-файлы.
+- На втором этапе выполняется финальный потоковый дедуп этих shard-файлов.
+- SQLite не используется.
 - Результат .bin содержит подряд идущие 20-байтные записи без разделителей.
 - Итоговый .bin и временные служебные файлы создаются в папке db.
 - Если выходной db/DATABASE.hash160.bin уже существует, при новом импорте он будет перезаписан.
@@ -92,46 +92,29 @@ class ScanSummary:
 
 @dataclass
 class SpaceEstimate:
-    estimated_bin_bytes: int
-    estimated_sqlite_bytes: int
+    estimated_output_bytes: int
+    estimated_temp_bytes: int
     additional_work_bytes: int
     peak_total_bytes: int
     free_bytes: int
 
 
-class SQLiteDeduper:
-    label = "SQLite (дисковая дедупликация)"
+class WriterPool:
+    def __init__(self) -> None:
+        self._handles: dict[Path, object] = {}
 
-    def __init__(self, database_path: Path) -> None:
-        self.database_path = database_path
-        self.connection = sqlite3.connect(database_path)
-        self.connection.execute("PRAGMA journal_mode=DELETE")
-        self.connection.execute("PRAGMA synchronous=NORMAL")
-        self.connection.execute("PRAGMA temp_store=MEMORY")
-        self.connection.execute("CREATE TABLE IF NOT EXISTS hashes (value BLOB PRIMARY KEY) WITHOUT ROWID")
-        self.connection.commit()
-        self.pending_operations = 0
+    def write(self, path: Path, payload: bytes) -> None:
+        handle = self._handles.get(path)
+        if handle is None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            handle = path.open("ab")
+            self._handles[path] = handle
+        handle.write(payload)
 
-    def add(self, value: bytes) -> bool:
-        cursor = self.connection.execute("INSERT OR IGNORE INTO hashes(value) VALUES (?)", (value,))
-        self.pending_operations += 1
-        if self.pending_operations >= SQLITE_COMMIT_EVERY:
-            self.connection.commit()
-            self.pending_operations = 0
-        return cursor.rowcount == 1
-
-    def close(self, success: bool) -> None:
-        try:
-            if self.pending_operations:
-                self.connection.commit()
-                self.pending_operations = 0
-        finally:
-            self.connection.close()
-        if success:
-            try:
-                self.database_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+    def close(self) -> None:
+        for handle in self._handles.values():
+            handle.close()
+        self._handles.clear()
 
 
 def print_stage(title: str) -> None:
@@ -155,18 +138,25 @@ def format_bytes(size: int) -> str:
 
 
 def ensure_bootstrap_files() -> list[Path]:
-    created: list[Path] = []
+    created_or_updated: list[Path] = []
     if not DATABASE_DIR.exists():
         DATABASE_DIR.mkdir(parents=True, exist_ok=True)
-        created.append(DATABASE_DIR)
-    if not README_PATH.exists():
+        created_or_updated.append(DATABASE_DIR)
+
+    current_readme = README_PATH.read_text(encoding="utf-8") if README_PATH.exists() else None
+    if current_readme != README_CONTENT:
         README_PATH.write_text(README_CONTENT, encoding="utf-8")
-        created.append(README_PATH)
-    return created
+        created_or_updated.append(README_PATH)
+
+    return created_or_updated
 
 
 def collect_input_files() -> list[Path]:
-    return sorted(path for path in DATABASE_DIR.iterdir() if path.is_file() and path.suffix.lower() == ".txt")
+    return sorted(
+        path
+        for path in DATABASE_DIR.iterdir()
+        if path.is_file() and path.suffix.lower() in TEXT_EXTENSIONS
+    )
 
 
 def extract_address(line: str) -> str:
@@ -198,16 +188,14 @@ def scan_input_files(input_files: list[Path]) -> ScanSummary:
 
 
 def estimate_required_space(scan_summary: ScanSummary) -> SpaceEstimate:
-    estimated_bin_bytes = scan_summary.total_nonempty_lines * 20
-    estimated_sqlite_bytes = (
-        scan_summary.total_nonempty_lines * SQLITE_ESTIMATED_BYTES_PER_ROW
-    ) + SQLITE_ESTIMATED_BASE_OVERHEAD
-    additional_work_bytes = estimated_bin_bytes + estimated_sqlite_bytes
+    estimated_output_bytes = scan_summary.total_nonempty_lines * RECORD_SIZE
+    estimated_temp_bytes = estimated_output_bytes
+    additional_work_bytes = estimated_output_bytes + estimated_temp_bytes + TEMP_SPACE_OVERHEAD
     peak_total_bytes = scan_summary.total_size_bytes + additional_work_bytes
-    free_bytes = shutil.disk_usage(OUTPUT_DIR).free
+    free_bytes = shutil.disk_usage(SCRIPT_DIR).free
     return SpaceEstimate(
-        estimated_bin_bytes=estimated_bin_bytes,
-        estimated_sqlite_bytes=estimated_sqlite_bytes,
+        estimated_output_bytes=estimated_output_bytes,
+        estimated_temp_bytes=estimated_temp_bytes,
         additional_work_bytes=additional_work_bytes,
         peak_total_bytes=peak_total_bytes,
         free_bytes=free_bytes,
@@ -215,7 +203,7 @@ def estimate_required_space(scan_summary: ScanSummary) -> SpaceEstimate:
 
 
 def print_preview(scan_summary: ScanSummary, space_estimate: SpaceEstimate) -> None:
-    print(f"Найдено .txt файлов: {len(scan_summary.files)}")
+    print(f"Найдено текстовых файлов: {len(scan_summary.files)}")
     print()
     print("Список файлов:")
     for info in scan_summary.files:
@@ -227,11 +215,11 @@ def print_preview(scan_summary: ScanSummary, space_estimate: SpaceEstimate) -> N
     print()
     print(f"Всего непустых строк во всех файлах: {scan_summary.total_nonempty_lines}")
     print(f"Суммарный размер входных файлов: {format_bytes(scan_summary.total_size_bytes)}")
-    print(f"Оценка размера итогового .bin: {format_bytes(space_estimate.estimated_bin_bytes)}")
-    print(f"Оценка временной SQLite-базы: {format_bytes(space_estimate.estimated_sqlite_bytes)}")
+    print(f"Оценка итогового .bin: {format_bytes(space_estimate.estimated_output_bytes)}")
+    print(f"Оценка временных shard-файлов: {format_bytes(space_estimate.estimated_temp_bytes)}")
     print(f"Дополнительно нужно свободного места на время работы: {format_bytes(space_estimate.additional_work_bytes)}")
     print(f"Пиково на диске с учётом входных файлов: {format_bytes(space_estimate.peak_total_bytes)}")
-    print(f"Свободно сейчас в папке db: {format_bytes(space_estimate.free_bytes)}")
+    print(f"Свободно сейчас на диске назначения: {format_bytes(space_estimate.free_bytes)}")
 
     if OUTPUT_PATH.exists():
         print()
@@ -248,11 +236,7 @@ def confirm_import() -> bool:
         f"Введите {IMPORT_CONFIRMATION} и нажмите Enter, чтобы начать импорт: "
     ).strip()
     normalized = raw.casefold()
-    return normalized in {
-        IMPORT_CONFIRMATION.casefold(),
-        "import",
-        "1",
-    }
+    return normalized in {IMPORT_CONFIRMATION.casefold(), "import", "1"}
 
 
 def sha256d(data: bytes) -> bytes:
@@ -331,7 +315,7 @@ def decode_cashaddr_hash160(address: str) -> bytes | None:
         return None
     if (version & 0x07) != 0:
         return None
-    if len(payload) != 20:
+    if len(payload) != RECORD_SIZE:
         return None
     return payload
 
@@ -384,12 +368,12 @@ def decode_bech32_hash160(address: str) -> bytes | None:
         return None
 
     payload = convertbits(data[1:], 5, 8, False)
-    if payload is None or len(payload) != 20:
+    if payload is None or len(payload) != RECORD_SIZE:
         return None
     return payload
 
 
-def decode_ethereum_hash160(address: str) -> bytes | None:
+def decode_evm_hash160(address: str) -> bytes | None:
     if not address.startswith("0x") or len(address) != 42:
         return None
 
@@ -426,7 +410,7 @@ def address_to_hash160(address: str) -> bytes | None:
         return None
 
     if address.startswith("0x"):
-        return decode_ethereum_hash160(address)
+        return decode_evm_hash160(address)
 
     if lowered.startswith(("bitcoincash:", "ecash:")) or (
         len(lowered) == 42 and lowered[0] in {"q", "p"} and all(char in BECH32_MAP for char in lowered)
@@ -438,93 +422,141 @@ def address_to_hash160(address: str) -> bytes | None:
 
     if address.startswith("r") and all(char in XRP_BASE58_MAP for char in address):
         payload = decode_base58_payload(address, XRP_BASE58_MAP, XRP_BASE58_ALPHABET[0])
-        if payload is not None and len(payload) == 20:
+        if payload is not None and len(payload) == RECORD_SIZE:
             return payload
 
     if 26 <= len(address) <= 35 and all(char in BASE58_MAP for char in address):
         payload = decode_base58_payload(address, BASE58_MAP, BASE58_ALPHABET[0])
-        if payload is not None and len(payload) == 20:
+        if payload is not None and len(payload) == RECORD_SIZE:
             return payload
 
     return None
 
 
-def make_sqlite_temp_path() -> Path:
-    return OUTPUT_DIR / f"{OUTPUT_PATH.name}.{uuid.uuid4().hex}.dedupe.sqlite"
+def make_work_dir() -> Path:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    work_dir = OUTPUT_DIR / f"_hash160_work_{uuid.uuid4().hex}"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    return work_dir
 
 
-def cleanup_sqlite_sidecars(temp_db_path: Path | None) -> None:
-    if temp_db_path is None:
-        return
-    candidates = [
-        Path(f"{temp_db_path}-journal"),
-        Path(f"{temp_db_path}-wal"),
-        Path(f"{temp_db_path}-shm"),
-    ]
-    for candidate in candidates:
-        try:
-            candidate.unlink(missing_ok=True)
-        except OSError:
-            pass
+def read_records(path: Path):
+    with path.open("rb") as source:
+        while True:
+            chunk = source.read(RECORD_SIZE)
+            if not chunk:
+                return
+            if len(chunk) != RECORD_SIZE:
+                raise ValueError(f"Бинарный shard повреждён: {path}")
+            yield chunk
 
 
-def process_files(input_files: list[Path]) -> tuple[Stats, Path]:
-    stats = Stats()
-    temp_db_path = make_sqlite_temp_path()
-    deduper = SQLiteDeduper(temp_db_path)
-    success = False
+def convert_inputs_to_shards(input_files: list[Path], work_dir: Path, stats: Stats) -> list[Path]:
+    shard_paths: set[Path] = set()
+    writers = WriterPool()
     total_files = len(input_files)
 
     try:
-        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-        with OUTPUT_PATH.open("wb") as binary_output:
-            for index, file_path in enumerate(input_files, start=1):
-                print(f"[Импорт {index}/{total_files}] Начат файл: {file_path.name}")
-                file_line_count = 0
-                with file_path.open("r", encoding="utf-8", errors="ignore") as source:
-                    for line in source:
-                        stats.lines_read += 1
-                        file_line_count += 1
-                        address = extract_address(line)
-                        if not address:
-                            stats.skipped += 1
-                            continue
+        for index, file_path in enumerate(input_files, start=1):
+            print(f"[Конвертация {index}/{total_files}] Начат файл: {file_path.name}")
+            file_line_count = 0
+            with file_path.open("r", encoding="utf-8", errors="ignore") as source:
+                for line in source:
+                    stats.lines_read += 1
+                    file_line_count += 1
+                    address = extract_address(line)
+                    if not address:
+                        stats.skipped += 1
+                        continue
 
-                        if looks_supported(address):
-                            stats.supported_candidates += 1
+                    if looks_supported(address):
+                        stats.supported_candidates += 1
 
-                        hash160 = address_to_hash160(address)
-                        if hash160 is None:
-                            stats.skipped += 1
-                            continue
+                    hash160 = address_to_hash160(address)
+                    if hash160 is None:
+                        stats.skipped += 1
+                        continue
 
-                        stats.converted += 1
-                        if not deduper.add(hash160):
-                            stats.duplicates_removed += 1
-                            continue
+                    stats.converted += 1
+                    shard_path = work_dir / f"{hash160[0]:02x}.bin"
+                    writers.write(shard_path, hash160)
+                    shard_paths.add(shard_path)
 
-                        binary_output.write(hash160)
-                        stats.unique_written += 1
-
-                stats.files_processed += 1
-                print(
-                    f"[Импорт {index}/{total_files}] Завершён файл: {file_path.name} | "
-                    f"строк прочитано: {file_line_count} | уникальных hash160 сейчас: {stats.unique_written}"
-                )
-
-        success = True
-        return stats, temp_db_path
+            stats.files_processed += 1
+            print(
+                f"[Конвертация {index}/{total_files}] Завершён файл: {file_path.name} | "
+                f"строк прочитано: {file_line_count} | конвертировано записей сейчас: {stats.converted}"
+            )
     finally:
-        deduper.close(success)
-        cleanup_sqlite_sidecars(temp_db_path)
+        writers.close()
+
+    return sorted(shard_paths)
+
+
+def partition_shard_file(shard_path: Path, next_level: int) -> list[Path]:
+    children: set[Path] = set()
+    writers = WriterPool()
+
+    try:
+        for record in read_records(shard_path):
+            child_path = shard_path.with_name(f"{shard_path.stem}_{record[next_level]:02x}.bin")
+            writers.write(child_path, record)
+            children.add(child_path)
+    finally:
+        writers.close()
+
+    shard_path.unlink(missing_ok=True)
+    return sorted(children)
+
+
+def dedupe_shard_file(shard_path: Path, level: int, output_handle, stats: Stats) -> None:
+    shard_size = shard_path.stat().st_size
+    if shard_size == 0:
+        shard_path.unlink(missing_ok=True)
+        return
+
+    if shard_size % RECORD_SIZE != 0:
+        raise ValueError(f"Неверный размер shard-файла: {shard_path}")
+
+    if shard_size <= IN_MEMORY_SHARD_THRESHOLD or level >= RECORD_SIZE - 1:
+        seen: set[bytes] = set()
+        for record in read_records(shard_path):
+            if record in seen:
+                stats.duplicates_removed += 1
+                continue
+            seen.add(record)
+            output_handle.write(record)
+            stats.unique_written += 1
+        shard_path.unlink(missing_ok=True)
+        return
+
+    print(
+        f"[Финальный дедуп] Shard {shard_path.name} слишком большой ({format_bytes(shard_size)}), "
+        f"делю по байту #{level + 2}"
+    )
+    child_paths = partition_shard_file(shard_path, level + 1)
+    for child_path in child_paths:
+        dedupe_shard_file(child_path, level + 1, output_handle, stats)
+
+
+def finalize_dedup(shard_paths: list[Path], work_dir: Path, stats: Stats) -> None:
+    with OUTPUT_PATH.open("wb") as output_handle:
+        total_shards = len(shard_paths)
+        for index, shard_path in enumerate(shard_paths, start=1):
+            if not shard_path.exists():
+                continue
+            print(f"[Финальный дедуп {index}/{total_shards}] Обрабатываю shard: {shard_path.name}")
+            dedupe_shard_file(shard_path, 0, output_handle, stats)
+
+    shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def print_summary(stats: Stats) -> None:
     print(f"Обработано файлов: {stats.files_processed}")
     print(f"Прочитано строк: {stats.lines_read}")
     print(f"Похоже на поддерживаемые адреса: {stats.supported_candidates}")
-    print(f"Успешно конвертировано в hash160: {stats.converted}")
-    print(f"Удалено дублей: {stats.duplicates_removed}")
+    print(f"Успешно конвертировано записей: {stats.converted}")
+    print(f"Удалено дублей на финальном дедупе: {stats.duplicates_removed}")
     print(f"Уникальных hash160 записано: {stats.unique_written}")
     print(f"Пропущено строк: {stats.skipped}")
     print(f"Выходной .bin файл: {OUTPUT_PATH}")
@@ -532,31 +564,20 @@ def print_summary(stats: Stats) -> None:
 
 
 def format_runtime_error(error: Exception) -> str:
-    if isinstance(error, sqlite3.Error):
-        return f"Ошибка SQLite: {error}"
     return f"Ошибка: {error}"
 
 
-def maybe_print_temp_db_path(temp_db_path: Path | None) -> None:
-    if temp_db_path is not None and temp_db_path.exists():
-        print(f"Временная SQLite база оставлена здесь: {temp_db_path}")
-        journal_path = Path(f"{temp_db_path}-journal")
-        wal_path = Path(f"{temp_db_path}-wal")
-        shm_path = Path(f"{temp_db_path}-shm")
-        if journal_path.exists():
-            print(f"SQLite journal файл: {journal_path}")
-        if wal_path.exists():
-            print(f"SQLite WAL файл: {wal_path}")
-        if shm_path.exists():
-            print(f"SQLite SHM файл: {shm_path}")
+def maybe_print_work_dir(work_dir: Path | None) -> None:
+    if work_dir is not None and work_dir.exists():
+        print(f"Временные shard-файлы оставлены здесь: {work_dir}")
 
 
 def run() -> tuple[int, Path | None]:
-    print_stage("ЭТАП 1/5 — ПОДГОТОВКА ОКРУЖЕНИЯ")
-    created_paths = ensure_bootstrap_files()
-    if created_paths:
-        print("Созданы служебные элементы:")
-        for path in created_paths:
+    print_stage("ЭТАП 1/6 — ПОДГОТОВКА ОКРУЖЕНИЯ")
+    created_or_updated = ensure_bootstrap_files()
+    if created_or_updated:
+        print("Созданы или обновлены служебные элементы:")
+        for path in created_or_updated:
             print(f"- {path}")
     else:
         print("Структура уже подготовлена.")
@@ -565,16 +586,16 @@ def run() -> tuple[int, Path | None]:
     if not input_files:
         print()
         print(f"Папка для входных файлов: {DATABASE_DIR}")
-        print("Внутри пока нет .txt файлов.")
+        print("Поддерживаются текстовые файлы: .txt, .csv, .tsv, .log, .list, .lst, .dat")
+        print("Внутри пока нет подходящих файлов.")
         print(f"Инструкция лежит здесь: {README_PATH}")
-        print(f"Результаты будут складываться сюда: {OUTPUT_DIR}")
-        print("Положите .txt файлы в папку DATABASE и запустите программу ещё раз.")
+        print("Положите файлы в папку DATABASE и запустите программу ещё раз.")
         return 0, None
 
-    print_stage("ЭТАП 2/5 — СКАНИРОВАНИЕ DATABASE")
+    print_stage("ЭТАП 2/6 — СКАНИРОВАНИЕ ВХОДНЫХ ФАЙЛОВ")
     scan_summary = scan_input_files(input_files)
 
-    print_stage("ЭТАП 3/5 — ПРЕДПРОСМОТР И ОЦЕНКА МЕСТА")
+    print_stage("ЭТАП 3/6 — ПРЕДПРОСМОТР И ОЦЕНКА МЕСТА")
     space_estimate = estimate_required_space(scan_summary)
     print_preview(scan_summary, space_estimate)
 
@@ -583,26 +604,32 @@ def run() -> tuple[int, Path | None]:
         print("Импорт отменён пользователем.")
         return 0, None
 
-    print_stage("ЭТАП 4/5 — ИМПОРТ И КОНВЕРТАЦИЯ")
-    stats, temp_db_path = process_files(input_files)
+    work_dir = make_work_dir()
+    stats = Stats()
 
-    print_stage("ЭТАП 5/5 — ИТОГОВАЯ СВОДКА")
+    print_stage("ЭТАП 4/6 — ПОТОКОВАЯ КОНВЕРТАЦИЯ В SHARD-ФАЙЛЫ")
+    shard_paths = convert_inputs_to_shards(input_files, work_dir, stats)
+
+    print_stage("ЭТАП 5/6 — ФИНАЛЬНЫЙ ПОТОКОВЫЙ ДЕДУП")
+    finalize_dedup(shard_paths, work_dir, stats)
+
+    print_stage("ЭТАП 6/6 — ИТОГОВАЯ СВОДКА")
     print_summary(stats)
-    return 0, temp_db_path
+    return 0, work_dir
 
 
 def main() -> int:
-    temp_db_path: Path | None = None
+    work_dir: Path | None = None
     exit_code = 0
     try:
-        exit_code, temp_db_path = run()
+        exit_code, work_dir = run()
     except KeyboardInterrupt:
         print("\nОстановлено пользователем.")
-        maybe_print_temp_db_path(temp_db_path)
+        maybe_print_work_dir(work_dir)
         exit_code = 1
     except Exception as error:
         print(format_runtime_error(error))
-        maybe_print_temp_db_path(temp_db_path)
+        maybe_print_work_dir(work_dir)
         exit_code = 1
     finally:
         print()
