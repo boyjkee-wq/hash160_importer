@@ -1,0 +1,18 @@
+# Large local datasets
+*.tsv
+
+# Runtime folders and outputs
+DATABASE/
+db/
+release/
+*.bin
+readme.txt
+
+# Python build artifacts
+__pycache__/
+*.pyc
+
+# PyInstaller
+build/
+dist/
+*.spec
